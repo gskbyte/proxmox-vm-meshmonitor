@@ -1,0 +1,55 @@
+{
+  "name": "MeshMonitor",
+  "slug": "meshmonitor-vm",
+  "categories": [
+    9
+  ],
+  "date_created": "2026-12-06",
+  "type": "vm",
+  "platforms": [
+    "pve"
+  ],
+  "updateable": true,
+  "privileged": false,
+  "architectures": [
+    "amd64",
+    "arm64"
+  ],
+  "interface_port": 3001,
+  "documentation": "https://meshmonitor.org/",
+  "website": "https://github.com/Yeraze/meshmonitor",
+  "logo": "",
+  "description": "MeshMonitor is a web application for monitoring Meshtastic and MeshCore networks. This script creates a Debian 13 virtual machine that runs MeshMonitor natively with Node.js and systemd, without Docker.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "vm/meshmonitor-vm.sh",
+      "config_path": "/etc/meshmonitor/meshmonitor.env",
+      "resources": {
+        "cpu": 2,
+        "ram": 2048,
+        "hdd": 10,
+        "os": "debian",
+        "version": "13"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": "admin",
+    "password": "changeme"
+  },
+  "notes": [
+    {
+      "text": "The Debian 13 nocloud image logs root in on the console without a password. Set a root password before you expose the VM.",
+      "type": "warning"
+    },
+    {
+      "text": "MeshMonitor installs on first boot. Monitor progress inside the VM with: tail -f /var/log/meshmonitor-setup.log",
+      "type": "info"
+    },
+    {
+      "text": "To update MeshMonitor inside the VM, run: meshmonitor-update (or re-run vm/meshmonitor-vm.sh).",
+      "type": "info"
+    }
+  ]
+}
