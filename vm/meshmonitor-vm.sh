@@ -327,6 +327,16 @@ apt-get install -y -qq --no-install-recommends \
   firmware-iwlwifi || true
 
 systemctl enable --now qemu-guest-agent || true
+
+# Reload btusb and D-Bus so a USB Bluetooth dongle attached at boot loads newly
+# installed firmware and BlueZ D-Bus policy immediately without a reboot.
+systemctl stop bluetooth.service 2>/dev/null || true
+modprobe -r btusb 2>/dev/null || true
+modprobe btusb 2>/dev/null || true
+udevadm trigger --subsystem-match=usb --action=add 2>/dev/null || true
+udevadm settle --timeout=5 2>/dev/null || true
+rfkill unblock bluetooth 2>/dev/null || true
+systemctl reload dbus.service 2>/dev/null || true
 systemctl enable --now bluetooth.service || true
 
 # Install Node.js 24 from NodeSource
@@ -837,6 +847,22 @@ if [[ "$EUID" -ne 0 ]]; then
 fi
 
 systemctl start bluetooth.service >/dev/null 2>&1 || true
+
+if [[ -z "$(bluetoothctl list 2>/dev/null || true)" ]]; then
+  echo "Bluetooth adapter not ready yet; reloading btusb and restarting bluetooth.service..."
+  systemctl stop bluetooth.service 2>/dev/null || true
+  modprobe -r btusb 2>/dev/null || true
+  modprobe btusb 2>/dev/null || true
+  udevadm trigger --subsystem-match=usb --action=add 2>/dev/null || true
+  udevadm settle --timeout=5 2>/dev/null || true
+  rfkill unblock bluetooth 2>/dev/null || true
+  systemctl reload dbus.service 2>/dev/null || true
+  systemctl start bluetooth.service 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    [[ -n "$(bluetoothctl list 2>/dev/null || true)" ]] && break
+    sleep 1
+  done
+fi
 
 if [[ -z "$(bluetoothctl list 2>/dev/null || true)" ]]; then
   echo "No Bluetooth adapter found in this VM." >&2
