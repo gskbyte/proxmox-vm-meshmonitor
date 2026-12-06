@@ -568,10 +568,59 @@ vm_resize_disk "scsi0" "$DISK_SIZE"
 set_description
 
 # ==============================================================================
-# START & SUMMARY
+# START, WAIT FOR FIRST-BOOT INSTALL & SUMMARY
 # ==============================================================================
 vm_start_vm "MeshMonitor VM"
 vm_wait_for_ip 180 || true
+
+SETUP_DONE=""
+SETUP_FAILED=""
+MESHMONITOR_READY=""
+if [[ "${START_VM:-yes}" == "yes" ]]; then
+  if vm_wait_guest_agent "$VMID" 120; then
+    msg_info "Waiting for MeshMonitor first-boot installation (this takes 1-5 minutes)"
+    SETUP_DEADLINE=$((SECONDS + 900))
+    while ((SECONDS < SETUP_DEADLINE)); do
+      if vm_guest_exec "$VMID" 10 test -f "$MESHMONITOR_SETUP_MARKER" >/dev/null 2>&1; then
+        SETUP_DONE="yes"
+        break
+      fi
+      SVC_STATE=""
+      if SVC_STATE="$(vm_guest_exec "$VMID" 10 systemctl show -p ActiveState --value meshmonitor-setup.service 2>/dev/null)"; then
+        SVC_STATE="${SVC_STATE//$'\r'/}"
+        if [[ "$SVC_STATE" == "failed" ]]; then
+          SETUP_FAILED="yes"
+          break
+        fi
+      fi
+      sleep 5
+    done
+
+    if [[ "$SETUP_DONE" == "yes" ]]; then
+      msg_ok "MeshMonitor first-boot installation completed"
+    elif [[ "$SETUP_FAILED" == "yes" ]]; then
+      msg_error "MeshMonitor first-boot installation failed (see /var/log/meshmonitor-setup.log inside the VM)"
+    else
+      msg_warn "MeshMonitor installation is still running after 15 minutes (see /var/log/meshmonitor-setup.log inside the VM)"
+    fi
+  else
+    msg_warn "QEMU guest agent did not respond; cannot monitor first-boot installation progress"
+  fi
+
+  if [[ "$SETUP_DONE" == "yes" && -z "${VM_IP:-}" ]]; then
+    vm_wait_for_ip 60 || true
+  fi
+
+  if [[ "$SETUP_DONE" == "yes" && -n "${VM_IP:-}" ]]; then
+    msg_info "Waiting for MeshMonitor web UI at http://${VM_IP}:3001"
+    if vm_wait_http "http://${VM_IP}:3001" 60; then
+      MESHMONITOR_READY="yes"
+      msg_ok "MeshMonitor is up at http://${VM_IP}:3001"
+    else
+      msg_warn "MeshMonitor did not respond on http://${VM_IP}:3001 yet (check: journalctl -u meshmonitor -f)"
+    fi
+  fi
+fi
 
 msg_warn "Debian nocloud console login: root (no password). Set a root password before exposing the VM."
 
@@ -581,9 +630,23 @@ vm_print_summary \
   "Setup Unit=meshmonitor-setup.service" \
   "Setup Marker=${MESHMONITOR_SETUP_MARKER}"
 
-vm_next_steps \
-  "MeshMonitor installs automatically on first boot (1-2 min with pre-built runtime, or 3-5 min from source). Monitor progress in the VM: tail -f /var/log/meshmonitor-setup.log" \
-  "Open http://${VM_IP:-<VM-IP>}:3001 once setup finishes (default login: admin / changeme)." \
-  "To update MeshMonitor later, run 'meshmonitor-update' (or re-run this script) inside the VM."
-
-vm_finish "VM created. MeshMonitor installation continues in the VM on first boot."
+if [[ "$MESHMONITOR_READY" == "yes" ]]; then
+  vm_next_steps \
+    "Open http://${VM_IP}:3001 (default login: admin / changeme)." \
+    "Set a root password in the VM console before exposing it on your network." \
+    "To update MeshMonitor later, run 'meshmonitor-update' (or re-run this script) inside the VM."
+  vm_finish "MeshMonitor VM is ready at http://${VM_IP}:3001."
+elif [[ "$SETUP_FAILED" == "yes" ]]; then
+  vm_next_steps \
+    "Inspect the setup log inside the VM: cat /var/log/meshmonitor-setup.log" \
+    "After fixing the cause, retry setup: systemctl restart meshmonitor-setup.service"
+  declare -f post_update_to_api >/dev/null 2>&1 && post_update_to_api "failed" "1"
+  echo
+  msg_error "VM created, but MeshMonitor first-boot setup failed. Check /var/log/meshmonitor-setup.log inside the VM.\n"
+else
+  vm_next_steps \
+    "Monitor first-boot progress in the VM: tail -f /var/log/meshmonitor-setup.log" \
+    "Open http://${VM_IP:-<VM-IP>}:3001 once setup finishes (default login: admin / changeme)." \
+    "To update MeshMonitor later, run 'meshmonitor-update' (or re-run this script) inside the VM."
+  vm_finish "VM created. MeshMonitor setup may still be finishing in the VM."
+fi

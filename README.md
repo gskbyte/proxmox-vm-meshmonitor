@@ -38,10 +38,11 @@ bash vm/meshmonitor-vm.sh
 ## First Boot
 
 MeshMonitor installs automatically on first boot through `meshmonitor-setup.service`.
-The setup uses the pre-built release runtime when a compatible archive is available (1 to 2 minutes).
-If no compatible archive is available, the setup builds MeshMonitor from source (3 to 5 minutes).
+The script waits until first-boot setup finishes and the web UI answers on port `3001`.
+Setup uses the pre-built release runtime when a compatible archive is available (1 to 2 minutes).
+If no compatible archive is available, setup builds MeshMonitor from source (3 to 5 minutes).
 
-To monitor setup progress inside the VM, run this command:
+To inspect setup logs inside the VM, run this command:
 
 ```bash
 tail -f /var/log/meshmonitor-setup.log
