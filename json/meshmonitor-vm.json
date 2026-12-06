@@ -52,7 +52,7 @@
       "type": "info"
     },
     {
-      "text": "BlueZ and meshtastic-ble-bridge are pre-installed (service disabled). After passing through a USB Bluetooth dongle, set BLE_ADDRESS in /etc/meshmonitor/ble-bridge.env and run: systemctl enable --now meshtastic-ble-bridge",
+      "text": "BlueZ, meshtastic-ble-bridge, and meshmonitor-ble-setup are pre-installed. Attach a USB Bluetooth dongle during creation (or later in Proxmox Hardware) and run 'meshmonitor-ble-setup' inside the VM.",
       "type": "info"
     }
   ]

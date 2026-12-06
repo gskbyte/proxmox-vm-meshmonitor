@@ -75,6 +75,7 @@ OS_VERSION="13"
 OS_CODENAME="trixie"
 OS_DISPLAY="Debian 13 (Trixie)"
 THIN="discard=on,ssd=1,"
+USB_DEVICE=""
 
 header_info
 echo -e "\n Loading..."
@@ -148,7 +149,73 @@ function advanced_settings() {
   fi
 }
 
+function select_usb_device() {
+  if [[ "${VM_UNATTENDED:-0}" == "1" ]]; then
+    if [[ -n "${VM_USB_DEVICE:-}" ]]; then
+      if [[ ! "$VM_USB_DEVICE" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]]; then
+        msg_error "Invalid VM_USB_DEVICE '${VM_USB_DEVICE}' (expected vendor:product, e.g. 0a12:0001)"
+        exit 1
+      fi
+      USB_DEVICE="${VM_USB_DEVICE,,}"
+      echo -e "${INFO}${BOLD}${DGN}USB Passthrough: ${BGN}${USB_DEVICE}${CL}"
+    fi
+    return 0
+  fi
+
+  command -v lsusb >/dev/null 2>&1 || return 0
+
+  if ! vm_dialog yesno "USB BLUETOOTH DONGLE" \
+    "Pass through a USB Bluetooth dongle to the VM now?\n\n(You can also attach it later in Proxmox Hardware settings.)" \
+    --defaultno 11 66; then
+    return 0
+  fi
+
+  local -a usb_ids=() usb_descs=() usb_items=() seen_ids=()
+  local line usb_id usb_desc default_idx=-1 i state
+  while IFS= read -r line; do
+    [[ "$line" == *"root hub"* ]] && continue
+    if [[ "$line" =~ ID[[:space:]]+([0-9a-fA-F]{4}:[0-9a-fA-F]{4})[[:space:]]*(.*) ]]; then
+      usb_id="${BASH_REMATCH[1],,}"
+      usb_desc="${BASH_REMATCH[2]:-USB Device}"
+      usb_desc="${usb_desc:0:48}"
+      [[ " ${seen_ids[*]:-} " == *" ${usb_id} "* ]] && continue
+      seen_ids+=("$usb_id")
+      usb_ids+=("$usb_id")
+      usb_descs+=("$usb_desc")
+      if ((default_idx < 0)) && [[ "${usb_desc,,}" == *bluetooth* || "${usb_desc,,}" == *" bt "* ]]; then
+        default_idx=$((${#usb_ids[@]} - 1))
+      fi
+    fi
+  done < <(lsusb 2>/dev/null || true)
+
+  if ((${#usb_ids[@]} == 0)); then
+    msg_warn "No USB devices found on this host; skipping USB passthrough."
+    return 0
+  fi
+
+  ((default_idx < 0)) && default_idx=0
+  for i in "${!usb_ids[@]}"; do
+    state="OFF"
+    ((i == default_idx)) && state="ON"
+    usb_items+=("${usb_ids[$i]}" "${usb_descs[$i]}" "$state")
+  done
+
+  local count=${#usb_ids[@]}
+  local menu_height=$((count > 10 ? 10 : count))
+  local box_height=$((menu_height + 8))
+
+  if vm_dialog radiolist "SELECT USB DEVICE" \
+    "Select the USB Bluetooth dongle to pass through.\nUse Space to select, Enter to confirm." \
+    "$box_height" 74 "$menu_height" "${usb_items[@]}"; then
+    if [[ -n "$VM_DIALOG_RESULT" ]]; then
+      USB_DEVICE="$VM_DIALOG_RESULT"
+      echo -e "${INFO}${BOLD}${DGN}USB Passthrough: ${BGN}${USB_DEVICE}${CL}"
+    fi
+  fi
+}
+
 vm_start_script "Use Default Settings?\n\nDefaults:\n• Debian 13 (Trixie)\n• 2 CPU Cores\n• 2 GB RAM\n• 10 GB Disk" 14 58
+select_usb_device
 post_to_api_vm
 
 vm_select_storage "$HN"
@@ -459,6 +526,138 @@ exec /opt/meshtastic-ble-bridge/.venv/bin/python -m cli.main "$BLE_ADDRESS" --po
 BLERUNEOF
 chmod 0755 /usr/local/sbin/meshtastic-ble-bridge-service
 
+cat > /usr/local/bin/meshmonitor-ble-setup <<'BLESETUPEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo "Please run meshmonitor-ble-setup as root (or with sudo)." >&2
+  exit 1
+fi
+
+ENV_FILE="/etc/meshmonitor/ble-bridge.env"
+
+systemctl start bluetooth.service >/dev/null 2>&1 || true
+
+if [[ -z "$(bluetoothctl list 2>/dev/null || true)" ]]; then
+  echo "No Bluetooth adapter found in this VM." >&2
+  echo "Attach your USB Bluetooth dongle in Proxmox (Hardware -> Add -> USB Device), reboot the VM, and run 'meshmonitor-ble-setup' again." >&2
+  exit 1
+fi
+
+bluetoothctl power on >/dev/null 2>&1 || true
+
+BLE_MAC=""
+while [[ -z "$BLE_MAC" ]]; do
+  echo ""
+  echo "Scanning for nearby Meshtastic BLE devices..."
+  SCAN_OUT="$(meshtastic-ble-bridge --scan 2>&1 || true)"
+
+  declare -a FOUND_MACS=() FOUND_LABELS=()
+  while IFS= read -r line; do
+    if [[ "$line" =~ ([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}) ]]; then
+      mac="${BASH_REMATCH[1]^^}"
+      label="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+      FOUND_MACS+=("$mac")
+      FOUND_LABELS+=("$label")
+    fi
+  done <<<"$SCAN_OUT"
+
+  echo ""
+  if ((${#FOUND_MACS[@]} > 0)); then
+    echo "Discovered Meshtastic devices:"
+    for i in "${!FOUND_MACS[@]}"; do
+      printf '  %d) %s\n' "$((i + 1))" "${FOUND_LABELS[$i]}"
+    done
+    echo "  r) Rescan"
+    echo "  m) Enter MAC address manually"
+    echo ""
+    read -r -p "Select a device [1-${#FOUND_MACS[@]}, r, m]: " choice
+    if [[ "$choice" == "r" || "$choice" == "R" ]]; then
+      continue
+    elif [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#FOUND_MACS[@]})); then
+      BLE_MAC="${FOUND_MACS[$((choice - 1))]}"
+    elif [[ "$choice" == "m" || "$choice" == "M" ]]; then
+      read -r -p "Enter Meshtastic BLE MAC address (e.g. AA:BB:CC:DD:EE:FF): " BLE_MAC
+    else
+      echo "Invalid selection."
+      continue
+    fi
+  else
+    echo "No Meshtastic BLE devices found."
+    read -r -p "Press [r] to rescan, or enter BLE MAC address manually (empty to quit): " choice
+    if [[ -z "$choice" ]]; then
+      exit 0
+    elif [[ "$choice" == "r" || "$choice" == "R" ]]; then
+      continue
+    else
+      BLE_MAC="$choice"
+    fi
+  fi
+
+  BLE_MAC="${BLE_MAC^^}"
+  if [[ ! "$BLE_MAC" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]]; then
+    echo "Invalid MAC address: ${BLE_MAC}"
+    BLE_MAC=""
+  fi
+done
+
+echo ""
+echo "Selected device: ${BLE_MAC}"
+
+if ! bluetoothctl info "$BLE_MAC" 2>/dev/null | grep -q "Paired: yes"; then
+  echo "Pairing with ${BLE_MAC} (if prompted for a PIN, enter the 6-digit Meshtastic passkey, often 123456)..."
+  # Ensure BlueZ has the device in cache before pairing
+  if ! bluetoothctl info "$BLE_MAC" >/dev/null 2>&1; then
+    bluetoothctl --timeout 10 scan on >/dev/null 2>&1 || true
+  fi
+  if ! bluetoothctl --agent KeyboardDisplay pair "$BLE_MAC"; then
+    echo "Warning: automatic pairing did not complete." >&2
+    read -r -p "Continue configuring the bridge anyway? [y/N]: " cont
+    if [[ ! "${cont:-n}" =~ ^[Yy]$ ]]; then
+      echo "You can pair manually with: bluetoothctl  (agent on -> pair ${BLE_MAC} -> trust ${BLE_MAC})"
+      exit 1
+    fi
+  fi
+else
+  echo "Device is already paired."
+fi
+
+bluetoothctl trust "$BLE_MAC" >/dev/null 2>&1 || true
+# Disconnect bluetoothctl so meshtastic-ble-bridge can claim the BLE connection cleanly
+bluetoothctl disconnect "$BLE_MAC" >/dev/null 2>&1 || true
+
+mkdir -p "$(dirname "$ENV_FILE")"
+if [[ -f "$ENV_FILE" ]] && grep -q '^#*BLE_ADDRESS=' "$ENV_FILE"; then
+  sed -i "s|^#*BLE_ADDRESS=.*|BLE_ADDRESS=${BLE_MAC}|" "$ENV_FILE"
+else
+  printf 'BLE_ADDRESS=%s\nBLE_PORT=4403\nBLE_EXTRA_ARGS=\n' "$BLE_MAC" > "$ENV_FILE"
+fi
+chmod 600 "$ENV_FILE"
+
+BLE_PORT="$(grep -E '^BLE_PORT=' "$ENV_FILE" | head -n1 | cut -d= -f2 || true)"
+BLE_PORT="${BLE_PORT:-4403}"
+
+echo "Enabling and starting meshtastic-ble-bridge.service..."
+systemctl enable meshtastic-ble-bridge.service >/dev/null
+systemctl restart meshtastic-ble-bridge.service
+
+sleep 3
+if systemctl is-active --quiet meshtastic-ble-bridge.service; then
+  echo ""
+  echo "BLE bridge is running for ${BLE_MAC} on TCP port ${BLE_PORT}."
+  echo "Next step in MeshMonitor web UI:"
+  echo "  Dashboard -> Sources (+) -> Host: 127.0.0.1, Port: ${BLE_PORT}"
+  echo ""
+  echo "View bridge logs: journalctl -u meshtastic-ble-bridge -f"
+else
+  echo "meshtastic-ble-bridge.service failed to start. Check logs:" >&2
+  echo "  journalctl -u meshtastic-ble-bridge -n 30 --no-pager" >&2
+  exit 1
+fi
+BLESETUPEOF
+chmod 0755 /usr/local/bin/meshmonitor-ble-setup
+
 if [[ ! -f /etc/meshmonitor/ble-bridge.env ]]; then
   cat > /etc/meshmonitor/ble-bridge.env <<'BLEENVEOF'
 # Meshtastic BLE-to-TCP Bridge configuration
@@ -565,6 +764,11 @@ qm set "$VMID" \
 msg_ok "Attached EFI and root disk"
 
 vm_resize_disk "scsi0" "$DISK_SIZE"
+if [[ -n "${USB_DEVICE:-}" ]]; then
+  msg_info "Attaching USB device ${USB_DEVICE}"
+  qm set "$VMID" --usb0 "host=${USB_DEVICE}" >/dev/null
+  msg_ok "Attached USB device ${USB_DEVICE}"
+fi
 set_description
 
 # ==============================================================================
@@ -626,6 +830,7 @@ msg_warn "Debian nocloud console login: root (no password). Set a root password 
 
 vm_print_summary \
   "OS=${OS_DISPLAY}" \
+  "USB Device=${USB_DEVICE}" \
   "Web Interface=http://${VM_IP:-<VM-IP>}:3001" \
   "Setup Unit=meshmonitor-setup.service" \
   "Setup Marker=${MESHMONITOR_SETUP_MARKER}"
@@ -634,6 +839,7 @@ if [[ "$MESHMONITOR_READY" == "yes" ]]; then
   vm_next_steps \
     "Open http://${VM_IP}:3001 (default login: admin / changeme)." \
     "Set a root password in the VM console before exposing it on your network." \
+    "To pair a Bluetooth Meshtastic node, run 'meshmonitor-ble-setup' inside the VM." \
     "To update MeshMonitor later, run 'meshmonitor-update' (or re-run this script) inside the VM."
   vm_finish "MeshMonitor VM is ready at http://${VM_IP}:3001."
 elif [[ "$SETUP_FAILED" == "yes" ]]; then

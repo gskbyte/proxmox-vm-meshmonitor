@@ -72,42 +72,24 @@ Useful updater options:
 - `meshmonitor-update -r`: Restore the previous backup.
 - `UPDATE_MODE=git meshmonitor-update`: Switch from release builds to the `main` branch.
 
-## Add a USB Bluetooth Dongle Later
+## Bluetooth Setup
 
-The VM pre-installs `bluez`, common USB Bluetooth firmware packages, and [`meshtastic-ble-bridge`](https://github.com/Yeraze/meshtastic-ble-bridge) in `/opt/meshtastic-ble-bridge`.
-The `meshtastic-ble-bridge.service` unit stays disabled until you configure a device MAC address.
-The script does not pass through USB hardware automatically.
+The VM pre-installs `bluez`, common USB Bluetooth firmware packages, [`meshtastic-ble-bridge`](https://github.com/Yeraze/meshtastic-ble-bridge), and the `meshmonitor-ble-setup` helper.
+During VM creation, the script asks if you want to pass through a USB Bluetooth dongle immediately.
 
-After you create the VM, do these steps to connect a BLE Meshtastic node:
+If you did not attach the USB Bluetooth dongle during VM creation, attach it later in Proxmox:
 
 1. Connect the USB Bluetooth dongle to the Proxmox VE host.
-2. In the Proxmox VE web UI, select the MeshMonitor VM.
-3. Open **Hardware** > **Add** > **USB Device**.
-4. Select **Use USB Vendor/Device ID** and choose your Bluetooth dongle.
-5. Reboot the VM.
-6. Confirm that the VM detects the adapter with `bluetoothctl list`.
-7. Scan for your Meshtastic node:
+2. In the Proxmox VE web UI, open **Hardware** > **Add** > **USB Device** on the MeshMonitor VM.
+3. Select **Use USB Vendor/Device ID**, choose your Bluetooth dongle, and reboot the VM.
+
+To pair your Meshtastic node and start the BLE bridge, run this command as `root` inside the VM:
 
 ```bash
-meshtastic-ble-bridge --scan
+meshmonitor-ble-setup
 ```
 
-8. Pair and trust the node in `bluetoothctl`:
+The helper scans for Meshtastic devices, pairs and trusts the selected node, saves the MAC address to `/etc/meshmonitor/ble-bridge.env`, and starts `meshtastic-ble-bridge.service` on port `4403`.
 
-```bash
-bluetoothctl
-pair AA:BB:CC:DD:EE:FF
-trust AA:BB:CC:DD:EE:FF
-exit
-```
-
-9. Put the node MAC address in `/etc/meshmonitor/ble-bridge.env` (`BLE_ADDRESS=AA:BB:CC:DD:EE:FF`).
-10. Enable and start the BLE bridge service:
-
-```bash
-systemctl enable --now meshtastic-ble-bridge
-```
-
-11. In the MeshMonitor web UI, add `127.0.0.1` on port `4403` as a source.
-
-To monitor bridge logs, run `journalctl -u meshtastic-ble-bridge -f`.
+After the helper finishes, open the MeshMonitor web UI and add `127.0.0.1` on port `4403` as a source.
+To inspect bridge logs, run `journalctl -u meshtastic-ble-bridge -f`.
