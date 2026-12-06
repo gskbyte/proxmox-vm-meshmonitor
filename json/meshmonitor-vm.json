@@ -52,7 +52,7 @@
       "type": "info"
     },
     {
-      "text": "BlueZ, meshtastic-ble-bridge, and meshmonitor-ble-setup are pre-installed. Attach a USB Bluetooth dongle during creation (or later in Proxmox Hardware) and run 'meshmonitor-ble-setup' inside the VM.",
+      "text": "BlueZ, MeshCore/Meshtastic BLE-to-TCP bridges, and meshmonitor-ble-setup are pre-installed. Attach a USB Bluetooth dongle during creation (or later in Proxmox Hardware) and run 'meshmonitor-ble-setup' inside the VM.",
       "type": "info"
     }
   ]

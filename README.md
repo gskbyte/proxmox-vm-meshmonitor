@@ -72,9 +72,9 @@ Useful updater options:
 - `meshmonitor-update -r`: Restore the previous backup.
 - `UPDATE_MODE=git meshmonitor-update`: Switch from release builds to the `main` branch.
 
-## Bluetooth Setup
+## Bluetooth Setup (MeshCore and Meshtastic)
 
-The VM pre-installs `bluez`, common USB Bluetooth firmware packages, [`meshtastic-ble-bridge`](https://github.com/Yeraze/meshtastic-ble-bridge), and the `meshmonitor-ble-setup` helper.
+The VM pre-installs `bluez`, common USB Bluetooth firmware packages, native BLE-to-TCP bridges for both **MeshCore** (port `5000`) and **Meshtastic** (port `4403`), and the `meshmonitor-ble-setup` helper.
 During VM creation, the script asks if you want to pass through a USB Bluetooth dongle immediately.
 
 If you did not attach the USB Bluetooth dongle during VM creation, attach it later in Proxmox:
@@ -83,13 +83,16 @@ If you did not attach the USB Bluetooth dongle during VM creation, attach it lat
 2. In the Proxmox VE web UI, open **Hardware** > **Add** > **USB Device** on the MeshMonitor VM.
 3. Select **Use USB Vendor/Device ID**, choose your Bluetooth dongle, and reboot the VM.
 
-To pair your Meshtastic node and start the BLE bridge, run this command as `root` inside the VM:
+To pair a MeshCore or Meshtastic node and start its BLE bridge, run this command as `root` inside the VM:
 
 ```bash
 meshmonitor-ble-setup
 ```
 
-The helper scans for Meshtastic devices, pairs and trusts the selected node, saves the MAC address to `/etc/meshmonitor/ble-bridge.env`, and starts `meshtastic-ble-bridge.service` on port `4403`.
+The helper scans for both MeshCore and Meshtastic BLE devices, pairs and trusts the selected node, writes its MAC address to the bridge config file, and starts the matching `systemd` service:
 
-After the helper finishes, open the MeshMonitor web UI and add `127.0.0.1` on port `4403` as a source.
-To inspect bridge logs, run `journalctl -u meshtastic-ble-bridge -f`.
+- **MeshCore:** `/etc/meshmonitor/meshcore-ble-bridge.env` and `meshcore-ble-bridge.service` (TCP port `5000`).
+- **Meshtastic:** `/etc/meshmonitor/ble-bridge.env` and `meshtastic-ble-bridge.service` (TCP port `4403`).
+
+After the helper finishes, open the MeshMonitor web UI and add a TCP source pointing to `127.0.0.1` on port `5000` (MeshCore) or `4403` (Meshtastic).
+To inspect bridge logs, run `journalctl -u meshcore-ble-bridge -f` or `journalctl -u meshtastic-ble-bridge -f`.

@@ -526,6 +526,307 @@ exec /opt/meshtastic-ble-bridge/.venv/bin/python -m cli.main "$BLE_ADDRESS" --po
 BLERUNEOF
 chmod 0755 /usr/local/sbin/meshtastic-ble-bridge-service
 
+# Stage native MeshCore BLE-to-TCP bridge (Nordic UART Service <-> MeshCore TCP framing on port 5000)
+install -d -m 0755 /usr/local/lib
+cat > /usr/local/lib/meshcore-ble-bridge.py <<'MCBRIDGEEOF'
+#!/usr/bin/env python3
+"""MeshCore BLE (Nordic UART Service) to TCP bridge for MeshMonitor."""
+import argparse
+import asyncio
+import logging
+import signal
+import struct
+import sys
+from typing import Set
+
+from bleak import BleakClient, BleakScanner
+
+NUS_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+NUS_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # app -> radio
+NUS_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # radio -> app
+MESHTASTIC_SERVICE_UUID = "6ba1b218-15a8-461f-9fa8-5dcae273eafd"
+
+FRAME_INCOMING = 0x3E  # '>' radio -> app
+FRAME_OUTGOING = 0x3C  # '<' app -> radio
+MAX_FRAME_LEN = 4096
+
+logger = logging.getLogger("meshcore-ble-bridge")
+
+
+async def scan_devices(include_meshtastic: bool = False, timeout: float = 8.0) -> None:
+    discovered = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    matches = []
+    for addr, (dev, adv) in discovered.items():
+        name = (adv.local_name or dev.name or "").strip()
+        uuids = {u.lower() for u in (adv.service_uuids or [])}
+        rssi = adv.rssi if adv.rssi is not None else -999
+        proto = None
+        if NUS_SERVICE_UUID in uuids or "meshcore" in name.lower():
+            proto = "MeshCore"
+        elif include_meshtastic and (
+            MESHTASTIC_SERVICE_UUID in uuids or "meshtastic" in name.lower()
+        ):
+            proto = "Meshtastic"
+        if proto:
+            matches.append((rssi, proto, name or "Unknown", addr.upper()))
+
+    matches.sort(key=lambda item: item[0], reverse=True)
+    if not matches:
+        print("No compatible BLE devices found")
+        return
+
+    for rssi, proto, name, addr in matches:
+        rssi_str = f" ({rssi} dBm)" if rssi > -999 else ""
+        print(f"[{proto}] {name} - {addr}{rssi_str}")
+
+
+class MeshCoreBLEBridge:
+    def __init__(self, address: str, host: str = "0.0.0.0", port: int = 5000):
+        self.address = address
+        self.host = host
+        self.port = port
+        self.clients: Set[asyncio.StreamWriter] = set()
+        self.ble_client: BleakClient | None = None
+        self.write_lock = asyncio.Lock()
+        self.stop_event = asyncio.Event()
+        self.disconnect_event = asyncio.Event()
+
+    def _on_ble_notify(self, _sender, data: bytearray) -> None:
+        if not data:
+            return
+        frame = struct.pack("<BH", FRAME_INCOMING, len(data)) + bytes(data)
+        dead = []
+        for writer in list(self.clients):
+            try:
+                writer.write(frame)
+            except Exception:
+                dead.append(writer)
+        for writer in dead:
+            self.clients.discard(writer)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def _on_ble_disconnect(self, _client: BleakClient) -> None:
+        logger.warning("BLE device %s disconnected", self.address)
+        self.disconnect_event.set()
+
+    async def _send_ble_frame(self, payload: bytes) -> None:
+        async with self.write_lock:
+            client = self.ble_client
+            if not client or not client.is_connected:
+                logger.warning("Dropping %d-byte TCP frame: BLE not connected", len(payload))
+                return
+            await client.write_gatt_char(NUS_RX_UUID, payload)
+
+    async def _handle_tcp_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        peer = writer.get_extra_info("peername")
+        logger.info("TCP client connected: %s", peer)
+        self.clients.add(writer)
+        buf = bytearray()
+        try:
+            while not self.stop_event.is_set():
+                chunk = await reader.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while len(buf) >= 3:
+                    frame_type = buf[0]
+                    if frame_type not in (FRAME_OUTGOING, FRAME_INCOMING):
+                        del buf[0]
+                        continue
+                    frame_len = struct.unpack_from("<H", buf, 1)[0]
+                    if frame_len == 0 or frame_len > MAX_FRAME_LEN:
+                        del buf[0]
+                        continue
+                    if len(buf) < 3 + frame_len:
+                        break
+                    payload = bytes(buf[3 : 3 + frame_len])
+                    del buf[: 3 + frame_len]
+                    await self._send_ble_frame(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("TCP client %s error: %s", peer, exc)
+        finally:
+            self.clients.discard(writer)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            logger.info("TCP client disconnected: %s", peer)
+
+    async def run(self) -> int:
+        server = await asyncio.start_server(self._handle_tcp_client, self.host, self.port)
+        logger.info("Listening on %s:%d for MeshCore TCP clients", self.host, self.port)
+
+        attempts = 0
+        max_attempts = 5
+        exit_code = 0
+
+        try:
+            while not self.stop_event.is_set():
+                self.disconnect_event.clear()
+                try:
+                    logger.info("Connecting to MeshCore BLE device %s...", self.address)
+                    target = await BleakScanner.find_device_by_address(self.address, timeout=10.0)
+                    ble_target = target if target is not None else self.address
+                    client = BleakClient(
+                        ble_target,
+                        disconnected_callback=self._on_ble_disconnect,
+                        timeout=20.0,
+                    )
+                    await client.connect()
+                    self.ble_client = client
+                    await client.start_notify(NUS_TX_UUID, self._on_ble_notify)
+                    attempts = 0
+                    logger.info("Connected to MeshCore BLE device %s", self.address)
+
+                    stop_task = asyncio.create_task(self.stop_event.wait())
+                    disc_task = asyncio.create_task(self.disconnect_event.wait())
+                    done, pending = await asyncio.wait(
+                        {stop_task, disc_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+
+                    try:
+                        if client.is_connected:
+                            await client.stop_notify(NUS_TX_UUID)
+                            await client.disconnect()
+                    except Exception:
+                        pass
+                    self.ble_client = None
+
+                    if self.stop_event.is_set():
+                        break
+                except Exception as exc:
+                    self.ble_client = None
+                    attempts += 1
+                    logger.warning(
+                        "BLE connection attempt %d/%d failed: %s", attempts, max_attempts, exc
+                    )
+                    if attempts >= max_attempts:
+                        logger.error("Failed to connect after %d attempts; exiting", max_attempts)
+                        exit_code = 1
+                        break
+                    delay = min(2 ** attempts, 30)
+                    try:
+                        await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            server.close()
+            for writer in list(self.clients):
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            await server.wait_closed()
+
+        return exit_code
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MeshCore BLE-to-TCP Bridge")
+    parser.add_argument("address", nargs="?", help="MeshCore BLE MAC address")
+    parser.add_argument("--host", default="0.0.0.0", help="TCP bind host (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=5000, help="TCP port (default: 5000)")
+    parser.add_argument("--scan", action="store_true", help="Scan for MeshCore BLE devices")
+    parser.add_argument(
+        "--scan-all",
+        action="store_true",
+        help="Scan for both MeshCore and Meshtastic BLE devices",
+    )
+    parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
+
+    if args.scan or args.scan_all:
+        asyncio.run(scan_devices(include_meshtastic=args.scan_all))
+        return
+
+    if not args.address:
+        parser.error("BLE address required (or use --scan / --scan-all)")
+
+    bridge = MeshCoreBLEBridge(args.address, host=args.host, port=args.port)
+
+    async def runner() -> int:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, bridge.stop_event.set)
+        return await bridge.run()
+
+    sys.exit(asyncio.run(runner()))
+
+
+if __name__ == "__main__":
+    main()
+MCBRIDGEEOF
+chmod 0755 /usr/local/lib/meshcore-ble-bridge.py
+
+cat > /usr/local/bin/meshcore-ble-bridge <<'MCCLIEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exec /opt/meshtastic-ble-bridge/.venv/bin/python /usr/local/lib/meshcore-ble-bridge.py "$@"
+MCCLIEOF
+chmod 0755 /usr/local/bin/meshcore-ble-bridge
+
+cat > /usr/local/sbin/meshcore-ble-bridge-service <<'MCRUNEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${BLE_ADDRESS:-}" ]]; then
+  echo "Set BLE_ADDRESS in /etc/meshmonitor/meshcore-ble-bridge.env first" >&2
+  exit 1
+fi
+read -r -a extra <<< "${BLE_EXTRA_ARGS:-}"
+exec /opt/meshtastic-ble-bridge/.venv/bin/python /usr/local/lib/meshcore-ble-bridge.py "$BLE_ADDRESS" --port "${BLE_PORT:-5000}" "${extra[@]}"
+MCRUNEOF
+chmod 0755 /usr/local/sbin/meshcore-ble-bridge-service
+
+if [[ ! -f /etc/meshmonitor/meshcore-ble-bridge.env ]]; then
+  cat > /etc/meshmonitor/meshcore-ble-bridge.env <<'MCENVEOF'
+# MeshCore BLE-to-TCP Bridge configuration
+# Run 'meshmonitor-ble-setup' to configure automatically, or set BLE_ADDRESS
+# below and run: systemctl enable --now meshcore-ble-bridge
+BLE_ADDRESS=
+BLE_PORT=5000
+# Optional extra flags, e.g. --verbose
+BLE_EXTRA_ARGS=
+MCENVEOF
+  chmod 600 /etc/meshmonitor/meshcore-ble-bridge.env
+fi
+
+cat > /etc/systemd/system/meshcore-ble-bridge.service <<'MCSVCEOF'
+[Unit]
+Description=MeshCore BLE-to-TCP Bridge
+After=network.target bluetooth.service dbus.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/meshmonitor/meshcore-ble-bridge.env
+ExecStart=/usr/local/sbin/meshcore-ble-bridge-service
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=meshcore-ble-bridge
+
+[Install]
+WantedBy=multi-user.target
+MCSVCEOF
+
 cat > /usr/local/bin/meshmonitor-ble-setup <<'BLESETUPEOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -534,8 +835,6 @@ if [[ "$EUID" -ne 0 ]]; then
   echo "Please run meshmonitor-ble-setup as root (or with sudo)." >&2
   exit 1
 fi
-
-ENV_FILE="/etc/meshmonitor/ble-bridge.env"
 
 systemctl start bluetooth.service >/dev/null 2>&1 || true
 
@@ -548,16 +847,19 @@ fi
 bluetoothctl power on >/dev/null 2>&1 || true
 
 BLE_MAC=""
+BLE_PROTO=""
 while [[ -z "$BLE_MAC" ]]; do
   echo ""
-  echo "Scanning for nearby Meshtastic BLE devices..."
-  SCAN_OUT="$(meshtastic-ble-bridge --scan 2>&1 || true)"
+  echo "Scanning for nearby MeshCore and Meshtastic BLE devices (8s)..."
+  SCAN_OUT="$(meshcore-ble-bridge --scan-all 2>&1 || true)"
 
-  declare -a FOUND_MACS=() FOUND_LABELS=()
+  declare -a FOUND_MACS=() FOUND_PROTOS=() FOUND_LABELS=()
   while IFS= read -r line; do
-    if [[ "$line" =~ ([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}) ]]; then
-      mac="${BASH_REMATCH[1]^^}"
+    if [[ "$line" =~ ^\[(MeshCore|Meshtastic)\].*([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}) ]]; then
+      proto="${BASH_REMATCH[1]}"
+      mac="${BASH_REMATCH[2]^^}"
       label="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+      FOUND_PROTOS+=("$proto")
       FOUND_MACS+=("$mac")
       FOUND_LABELS+=("$label")
     fi
@@ -565,7 +867,7 @@ while [[ -z "$BLE_MAC" ]]; do
 
   echo ""
   if ((${#FOUND_MACS[@]} > 0)); then
-    echo "Discovered Meshtastic devices:"
+    echo "Discovered BLE devices:"
     for i in "${!FOUND_MACS[@]}"; do
       printf '  %d) %s\n' "$((i + 1))" "${FOUND_LABELS[$i]}"
     done
@@ -577,14 +879,16 @@ while [[ -z "$BLE_MAC" ]]; do
       continue
     elif [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#FOUND_MACS[@]})); then
       BLE_MAC="${FOUND_MACS[$((choice - 1))]}"
+      BLE_PROTO="${FOUND_PROTOS[$((choice - 1))]}"
     elif [[ "$choice" == "m" || "$choice" == "M" ]]; then
-      read -r -p "Enter Meshtastic BLE MAC address (e.g. AA:BB:CC:DD:EE:FF): " BLE_MAC
+      read -r -p "Enter BLE MAC address (e.g. AA:BB:CC:DD:EE:FF): " BLE_MAC
+      BLE_PROTO=""
     else
       echo "Invalid selection."
       continue
     fi
   else
-    echo "No Meshtastic BLE devices found."
+    echo "No MeshCore or Meshtastic BLE devices found."
     read -r -p "Press [r] to rescan, or enter BLE MAC address manually (empty to quit): " choice
     if [[ -z "$choice" ]]; then
       exit 0
@@ -592,6 +896,7 @@ while [[ -z "$BLE_MAC" ]]; do
       continue
     else
       BLE_MAC="$choice"
+      BLE_PROTO=""
     fi
   fi
 
@@ -599,14 +904,37 @@ while [[ -z "$BLE_MAC" ]]; do
   if [[ ! "$BLE_MAC" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]]; then
     echo "Invalid MAC address: ${BLE_MAC}"
     BLE_MAC=""
+    BLE_PROTO=""
   fi
 done
 
+if [[ -z "$BLE_PROTO" ]]; then
+  echo ""
+  echo "Select protocol for ${BLE_MAC}:"
+  echo "  1) MeshCore   (BLE -> TCP port 5000)"
+  echo "  2) Meshtastic (BLE -> TCP port 4403)"
+  read -r -p "Choice [1-2, default=1]: " pchoice
+  case "${pchoice:-1}" in
+    2) BLE_PROTO="Meshtastic" ;;
+    *) BLE_PROTO="MeshCore" ;;
+  esac
+fi
+
+if [[ "$BLE_PROTO" == "MeshCore" ]]; then
+  ENV_FILE="/etc/meshmonitor/meshcore-ble-bridge.env"
+  SVC_NAME="meshcore-ble-bridge.service"
+  DEFAULT_PORT="5000"
+else
+  ENV_FILE="/etc/meshmonitor/ble-bridge.env"
+  SVC_NAME="meshtastic-ble-bridge.service"
+  DEFAULT_PORT="4403"
+fi
+
 echo ""
-echo "Selected device: ${BLE_MAC}"
+echo "Selected ${BLE_PROTO} device: ${BLE_MAC}"
 
 if ! bluetoothctl info "$BLE_MAC" 2>/dev/null | grep -q "Paired: yes"; then
-  echo "Pairing with ${BLE_MAC} (if prompted for a PIN, enter the 6-digit Meshtastic passkey, often 123456)..."
+  echo "Pairing with ${BLE_MAC} (if prompted for a PIN, enter the 6-digit passkey, often 123456)..."
   # Ensure BlueZ has the device in cache before pairing
   if ! bluetoothctl info "$BLE_MAC" >/dev/null 2>&1; then
     bluetoothctl --timeout 10 scan on >/dev/null 2>&1 || true
@@ -624,35 +952,35 @@ else
 fi
 
 bluetoothctl trust "$BLE_MAC" >/dev/null 2>&1 || true
-# Disconnect bluetoothctl so meshtastic-ble-bridge can claim the BLE connection cleanly
+# Disconnect bluetoothctl so the BLE bridge can claim the BLE connection cleanly
 bluetoothctl disconnect "$BLE_MAC" >/dev/null 2>&1 || true
 
 mkdir -p "$(dirname "$ENV_FILE")"
 if [[ -f "$ENV_FILE" ]] && grep -q '^#*BLE_ADDRESS=' "$ENV_FILE"; then
   sed -i "s|^#*BLE_ADDRESS=.*|BLE_ADDRESS=${BLE_MAC}|" "$ENV_FILE"
 else
-  printf 'BLE_ADDRESS=%s\nBLE_PORT=4403\nBLE_EXTRA_ARGS=\n' "$BLE_MAC" > "$ENV_FILE"
+  printf 'BLE_ADDRESS=%s\nBLE_PORT=%s\nBLE_EXTRA_ARGS=\n' "$BLE_MAC" "$DEFAULT_PORT" > "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
 
 BLE_PORT="$(grep -E '^BLE_PORT=' "$ENV_FILE" | head -n1 | cut -d= -f2 || true)"
-BLE_PORT="${BLE_PORT:-4403}"
+BLE_PORT="${BLE_PORT:-$DEFAULT_PORT}"
 
-echo "Enabling and starting meshtastic-ble-bridge.service..."
-systemctl enable meshtastic-ble-bridge.service >/dev/null
-systemctl restart meshtastic-ble-bridge.service
+echo "Enabling and starting ${SVC_NAME}..."
+systemctl enable "$SVC_NAME" >/dev/null
+systemctl restart "$SVC_NAME"
 
 sleep 3
-if systemctl is-active --quiet meshtastic-ble-bridge.service; then
+if systemctl is-active --quiet "$SVC_NAME"; then
   echo ""
-  echo "BLE bridge is running for ${BLE_MAC} on TCP port ${BLE_PORT}."
+  echo "${BLE_PROTO} BLE bridge is running for ${BLE_MAC} on TCP port ${BLE_PORT}."
   echo "Next step in MeshMonitor web UI:"
-  echo "  Dashboard -> Sources (+) -> Host: 127.0.0.1, Port: ${BLE_PORT}"
+  echo "  Dashboard -> Sources (+) -> ${BLE_PROTO} (TCP) -> Host: 127.0.0.1, Port: ${BLE_PORT}"
   echo ""
-  echo "View bridge logs: journalctl -u meshtastic-ble-bridge -f"
+  echo "View bridge logs: journalctl -u ${SVC_NAME} -f"
 else
-  echo "meshtastic-ble-bridge.service failed to start. Check logs:" >&2
-  echo "  journalctl -u meshtastic-ble-bridge -n 30 --no-pager" >&2
+  echo "${SVC_NAME} failed to start. Check logs:" >&2
+  echo "  journalctl -u ${SVC_NAME} -n 30 --no-pager" >&2
   exit 1
 fi
 BLESETUPEOF
@@ -839,7 +1167,7 @@ if [[ "$MESHMONITOR_READY" == "yes" ]]; then
   vm_next_steps \
     "Open http://${VM_IP}:3001 (default login: admin / changeme)." \
     "Set a root password in the VM console before exposing it on your network." \
-    "To pair a Bluetooth Meshtastic node, run 'meshmonitor-ble-setup' inside the VM." \
+    "To pair a Bluetooth MeshCore or Meshtastic node, run 'meshmonitor-ble-setup' inside the VM." \
     "To update MeshMonitor later, run 'meshmonitor-update' (or re-run this script) inside the VM."
   vm_finish "MeshMonitor VM is ready at http://${VM_IP}:3001."
 elif [[ "$SETUP_FAILED" == "yes" ]]; then
