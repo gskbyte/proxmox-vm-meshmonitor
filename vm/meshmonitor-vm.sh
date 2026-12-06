@@ -590,6 +590,150 @@ async def scan_devices(include_meshtastic: bool = False, timeout: float = 8.0) -
         print(f"[{proto}] {name} - {addr}{rssi_str}")
 
 
+async def pair_device(address: str, pin: str | None = None) -> int:
+    from dbus_fast import BusType, DBusError, Variant
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.service import ServiceInterface
+    try:
+        from dbus_fast.service import dbus_method as _dbus_method
+    except ImportError:
+        from dbus_fast.service import method as _dbus_method
+
+    target_addr = address.upper()
+    agent_path = "/org/meshmonitor/ble_agent"
+
+    class BlueZPairingAgent(ServiceInterface):
+        def __init__(self, preset_pin: str | None):
+            super().__init__("org.bluez.Agent1")
+            self.preset_pin = preset_pin
+
+        async def _get_pin_str(self) -> str:
+            if self.preset_pin is not None:
+                print(f"Supplying BLE PIN to device {target_addr}...")
+                return self.preset_pin
+            entered = await asyncio.to_thread(
+                input, f"Enter 6-digit BLE PIN shown on {target_addr}: "
+            )
+            entered = entered.strip()
+            if not entered:
+                raise DBusError("org.bluez.Error.Canceled", "No PIN entered")
+            return entered
+
+        @_dbus_method()
+        def Release(self):
+            pass
+
+        @_dbus_method()
+        def Cancel(self):
+            logger.warning("Pairing canceled by BlueZ")
+
+        @_dbus_method()
+        async def RequestPinCode(self, device: "o") -> "s":
+            return await self._get_pin_str()
+
+        @_dbus_method()
+        async def RequestPasskey(self, device: "o") -> "u":
+            pin_str = await self._get_pin_str()
+            if not pin_str.isdigit():
+                raise DBusError("org.bluez.Error.Rejected", "Passkey must be numeric")
+            return int(pin_str)
+
+        @_dbus_method()
+        def DisplayPinCode(self, device: "o", pincode: "s"):
+            print(f"Device PIN code: {pincode}")
+
+        @_dbus_method()
+        def DisplayPasskey(self, device: "o", passkey: "u", entered: "q"):
+            print(f"Device passkey: {passkey:06d} (entered: {entered})")
+
+        @_dbus_method()
+        def RequestConfirmation(self, device: "o", passkey: "u"):
+            print(f"Confirming passkey {passkey:06d} for {target_addr}")
+
+        @_dbus_method()
+        def RequestAuthorization(self, device: "o"):
+            pass
+
+        @_dbus_method()
+        def AuthorizeService(self, device: "o", uuid: "s"):
+            pass
+
+    print(f"Discovering {target_addr} before pairing...")
+    dev = await BleakScanner.find_device_by_address(target_addr, timeout=12.0)
+    dev_path = None
+    if dev is not None and isinstance(getattr(dev, "details", None), dict):
+        dev_path = dev.details.get("path")
+
+    bus = MessageBus(bus_type=BusType.SYSTEM)
+    await bus.connect()
+    agent = BlueZPairingAgent(pin)
+    bus.export(agent_path, agent)
+    agent_mgr = None
+    registered = False
+
+    try:
+        bluez_intro = await bus.introspect("org.bluez", "/org/bluez")
+        bluez_obj = bus.get_proxy_object("org.bluez", "/org/bluez", bluez_intro)
+        agent_mgr = bluez_obj.get_interface("org.bluez.AgentManager1")
+        await agent_mgr.call_register_agent(agent_path, "KeyboardDisplay")
+        registered = True
+        await agent_mgr.call_request_default_agent(agent_path)
+
+        if not dev_path:
+            root_intro = await bus.introspect("org.bluez", "/")
+            root_obj = bus.get_proxy_object("org.bluez", "/", root_intro)
+            obj_mgr = root_obj.get_interface("org.freedesktop.DBus.ObjectManager")
+            managed = await obj_mgr.call_get_managed_objects()
+            for path, ifaces in managed.items():
+                dprops = ifaces.get("org.bluez.Device1")
+                if dprops and "Address" in dprops:
+                    val = dprops["Address"].value
+                    if isinstance(val, str) and val.upper() == target_addr:
+                        dev_path = path
+                        break
+
+        if not dev_path:
+            print(f"Device {target_addr} not found by BlueZ. Make sure it is powered on and nearby.", file=sys.stderr)
+            return 1
+
+        dev_intro = await bus.introspect("org.bluez", dev_path)
+        dev_obj = bus.get_proxy_object("org.bluez", dev_path, dev_intro)
+        dev_iface = dev_obj.get_interface("org.bluez.Device1")
+        props_iface = dev_obj.get_interface("org.freedesktop.DBus.Properties")
+
+        paired_var = await props_iface.call_get("org.bluez.Device1", "Paired")
+        if bool(paired_var.value):
+            print(f"Device {target_addr} is already paired.")
+        else:
+            print(f"Pairing with {target_addr}...")
+            try:
+                await dev_iface.call_pair()
+                print(f"Paired successfully with {target_addr}.")
+            except DBusError as exc:
+                if "AlreadyExists" in str(exc):
+                    print(f"Device {target_addr} is already paired.")
+                else:
+                    print(f"Pairing failed: {exc}", file=sys.stderr)
+                    return 1
+
+        try:
+            await props_iface.call_set("org.bluez.Device1", "Trusted", Variant("b", True))
+        except Exception as exc:
+            logger.warning("Could not mark device trusted: %s", exc)
+        try:
+            await dev_iface.call_disconnect()
+        except Exception:
+            pass
+        return 0
+    finally:
+        if registered and agent_mgr is not None:
+            try:
+                await agent_mgr.call_unregister_agent(agent_path)
+            except Exception:
+                pass
+        bus.disconnect()
+
+
 class MeshCoreBLEBridge:
     def __init__(self, address: str, host: str = "0.0.0.0", port: int = 5000):
         self.address = address
@@ -754,6 +898,16 @@ def main() -> None:
         action="store_true",
         help="Scan for both MeshCore and Meshtastic BLE devices",
     )
+    parser.add_argument(
+        "--pair",
+        action="store_true",
+        help="Pair and trust the BLE device (handles PIN/passkey prompts via BlueZ Agent1)",
+    )
+    parser.add_argument(
+        "--pin",
+        default=None,
+        help="Optional 6-digit BLE pairing PIN for --pair (omit to prompt interactively)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
@@ -768,6 +922,9 @@ def main() -> None:
 
     if not args.address:
         parser.error("BLE address required (or use --scan / --scan-all)")
+
+    if args.pair:
+        sys.exit(asyncio.run(pair_device(args.address, pin=args.pin)))
 
     bridge = MeshCoreBLEBridge(args.address, host=args.host, port=args.port)
 
@@ -960,16 +1117,22 @@ echo ""
 echo "Selected ${BLE_PROTO} device: ${BLE_MAC}"
 
 if ! bluetoothctl info "$BLE_MAC" 2>/dev/null | grep -q "Paired: yes"; then
-  echo "Pairing with ${BLE_MAC} (if prompted for a PIN, enter the 6-digit passkey, often 123456)..."
-  # Ensure BlueZ has the device in cache before pairing
-  if ! bluetoothctl info "$BLE_MAC" >/dev/null 2>&1; then
-    bluetoothctl --timeout 10 scan on >/dev/null 2>&1 || true
+  # Clear any stale unpaired BlueZ cache entry from a previous failed attempt
+  if bluetoothctl info "$BLE_MAC" >/dev/null 2>&1; then
+    bluetoothctl remove "$BLE_MAC" >/dev/null 2>&1 || true
   fi
-  if ! bluetoothctl --agent KeyboardDisplay pair "$BLE_MAC"; then
+  echo ""
+  read -r -p "Enter 6-digit BLE pairing PIN for ${BLE_MAC} [123456] (type 'ask' for on-screen PIN): " pin_input
+  pin_input="${pin_input:-123456}"
+  PAIR_ARGS=(--pair "$BLE_MAC")
+  if [[ "${pin_input,,}" != "ask" && "$pin_input" != "-" ]]; then
+    PAIR_ARGS+=(--pin "$pin_input")
+  fi
+  if ! meshcore-ble-bridge "${PAIR_ARGS[@]}"; then
     echo "Warning: automatic pairing did not complete." >&2
     read -r -p "Continue configuring the bridge anyway? [y/N]: " cont
     if [[ ! "${cont:-n}" =~ ^[Yy]$ ]]; then
-      echo "You can pair manually with: bluetoothctl  (agent on -> pair ${BLE_MAC} -> trust ${BLE_MAC})"
+      echo "Retry with 'meshmonitor-ble-setup' or pair manually using 'bluetoothctl'."
       exit 1
     fi
   fi
