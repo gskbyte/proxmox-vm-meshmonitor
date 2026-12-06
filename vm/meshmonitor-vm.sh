@@ -216,6 +216,13 @@ if ! grep -q '^/swapfile ' /etc/fstab; then
   echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
+# Enable non-free-firmware for USB Bluetooth dongle firmware packages
+if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
+  sed -i '/^Components:/{/non-free-firmware/!s/$/ non-free-firmware/}' /etc/apt/sources.list.d/debian.sources
+elif [[ -f /etc/apt/sources.list ]]; then
+  sed -i '/^deb /{/non-free-firmware/!s/$/ non-free-firmware/}' /etc/apt/sources.list
+fi
+
 # Install system dependencies
 echo "[$(date)] Installing system packages..."
 for attempt in 1 2 3; do
@@ -239,10 +246,21 @@ apt-get install -y -qq --no-install-recommends \
   build-essential \
   python3 \
   python3-dev \
+  python3-venv \
   libsqlite3-dev \
+  dbus \
+  bluez \
   qemu-guest-agent
 
+# Install common USB Bluetooth dongle firmware (best-effort)
+apt-get install -y -qq --no-install-recommends \
+  bluez-firmware \
+  firmware-realtek \
+  firmware-brcm80211 \
+  firmware-iwlwifi || true
+
 systemctl enable --now qemu-guest-agent || true
+systemctl enable --now bluetooth.service || true
 
 # Install Node.js 24 from NodeSource
 if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt 24 ]]; then
@@ -406,6 +424,80 @@ chown -R meshmonitor:meshmonitor /opt/meshmonitor /data /etc/meshmonitor
 
 # Install and start systemd service (core MeshMonitor only)
 cp /opt/meshmonitor/lxc/systemd/meshmonitor.service /etc/systemd/system/meshmonitor.service
+
+# Stage native meshtastic-ble-bridge (disabled until USB dongle + BLE MAC are configured)
+echo "[$(date)] Staging Yeraze/meshtastic-ble-bridge..."
+if ! git -C /opt/meshtastic-ble-bridge rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  rm -rf /opt/meshtastic-ble-bridge
+  git clone --depth 1 https://github.com/Yeraze/meshtastic-ble-bridge.git /opt/meshtastic-ble-bridge
+fi
+
+if [[ ! -x /opt/meshtastic-ble-bridge/.venv/bin/python ]]; then
+  python3 -m venv /opt/meshtastic-ble-bridge/.venv
+fi
+/opt/meshtastic-ble-bridge/.venv/bin/pip install --no-cache-dir -r /opt/meshtastic-ble-bridge/src/requirements.txt \
+  || /opt/meshtastic-ble-bridge/.venv/bin/pip install --no-cache-dir 'meshtastic>=2.3.12' 'bleak>=0.21.1'
+
+cat > /usr/local/bin/meshtastic-ble-bridge <<'BLECLIEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cd /opt/meshtastic-ble-bridge/src
+exec /opt/meshtastic-ble-bridge/.venv/bin/python -m cli.main "$@"
+BLECLIEOF
+chmod 0755 /usr/local/bin/meshtastic-ble-bridge
+
+cat > /usr/local/sbin/meshtastic-ble-bridge-service <<'BLERUNEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${BLE_ADDRESS:-}" ]]; then
+  echo "Set BLE_ADDRESS in /etc/meshmonitor/ble-bridge.env first" >&2
+  exit 1
+fi
+read -r -a extra <<< "${BLE_EXTRA_ARGS:-}"
+cd /opt/meshtastic-ble-bridge/src
+exec /opt/meshtastic-ble-bridge/.venv/bin/python -m cli.main "$BLE_ADDRESS" --port "${BLE_PORT:-4403}" "${extra[@]}"
+BLERUNEOF
+chmod 0755 /usr/local/sbin/meshtastic-ble-bridge-service
+
+if [[ ! -f /etc/meshmonitor/ble-bridge.env ]]; then
+  cat > /etc/meshmonitor/ble-bridge.env <<'BLEENVEOF'
+# Meshtastic BLE-to-TCP Bridge configuration
+# 1. Attach your USB Bluetooth dongle to this VM in Proxmox and reboot.
+# 2. Scan and pair your Meshtastic node:
+#      meshtastic-ble-bridge --scan
+#      bluetoothctl   (then: pair <MAC>, trust <MAC>, exit)
+# 3. Set BLE_ADDRESS below, then enable the service:
+#      systemctl enable --now meshtastic-ble-bridge
+BLE_ADDRESS=
+BLE_PORT=4403
+# Optional extra flags, e.g. --cache-nodes --verbose
+BLE_EXTRA_ARGS=
+BLEENVEOF
+  chmod 600 /etc/meshmonitor/ble-bridge.env
+fi
+
+cat > /etc/systemd/system/meshtastic-ble-bridge.service <<'BLESVCEOF'
+[Unit]
+Description=Meshtastic BLE-to-TCP Bridge
+Documentation=https://github.com/Yeraze/meshtastic-ble-bridge
+After=network.target bluetooth.service dbus.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/meshtastic-ble-bridge/src
+EnvironmentFile=/etc/meshmonitor/ble-bridge.env
+ExecStart=/usr/local/sbin/meshtastic-ble-bridge-service
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=meshtastic-ble-bridge
+
+[Install]
+WantedBy=multi-user.target
+BLESVCEOF
+
 systemctl daemon-reload
 systemctl enable --now meshmonitor.service
 

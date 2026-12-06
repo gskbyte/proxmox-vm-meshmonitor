@@ -73,21 +73,40 @@ Useful updater options:
 
 ## Add a USB Bluetooth Dongle Later
 
-This script does not pass through or configure Bluetooth hardware.
-After you create the VM, do these steps to attach a USB Bluetooth dongle:
+The VM pre-installs `bluez`, common USB Bluetooth firmware packages, and [`meshtastic-ble-bridge`](https://github.com/Yeraze/meshtastic-ble-bridge) in `/opt/meshtastic-ble-bridge`.
+The `meshtastic-ble-bridge.service` unit stays disabled until you configure a device MAC address.
+The script does not pass through USB hardware automatically.
+
+After you create the VM, do these steps to connect a BLE Meshtastic node:
 
 1. Connect the USB Bluetooth dongle to the Proxmox VE host.
 2. In the Proxmox VE web UI, select the MeshMonitor VM.
 3. Open **Hardware** > **Add** > **USB Device**.
 4. Select **Use USB Vendor/Device ID** and choose your Bluetooth dongle.
 5. Reboot the VM.
-6. Inside the VM, install the Linux Bluetooth stack:
+6. Confirm that the VM detects the adapter with `bluetoothctl list`.
+7. Scan for your Meshtastic node:
 
 ```bash
-apt-get update && apt-get install -y bluez
-systemctl enable --now bluetooth
+meshtastic-ble-bridge --scan
 ```
 
-7. Confirm that the VM detects the adapter with `bluetoothctl list`.
+8. Pair and trust the node in `bluetoothctl`:
 
-To connect a BLE-only Meshtastic node to MeshMonitor, you can install [`meshtastic-ble-bridge`](https://github.com/Yeraze/meshtastic-ble-bridge) inside the VM and point MeshMonitor to its TCP port (`4403`).
+```bash
+bluetoothctl
+pair AA:BB:CC:DD:EE:FF
+trust AA:BB:CC:DD:EE:FF
+exit
+```
+
+9. Put the node MAC address in `/etc/meshmonitor/ble-bridge.env` (`BLE_ADDRESS=AA:BB:CC:DD:EE:FF`).
+10. Enable and start the BLE bridge service:
+
+```bash
+systemctl enable --now meshtastic-ble-bridge
+```
+
+11. In the MeshMonitor web UI, add `127.0.0.1` on port `4403` as a source.
+
+To monitor bridge logs, run `journalctl -u meshtastic-ble-bridge -f`.

@@ -50,6 +50,10 @@
     {
       "text": "To update MeshMonitor inside the VM, run: meshmonitor-update (or re-run vm/meshmonitor-vm.sh).",
       "type": "info"
+    },
+    {
+      "text": "BlueZ and meshtastic-ble-bridge are pre-installed (service disabled). After passing through a USB Bluetooth dongle, set BLE_ADDRESS in /etc/meshmonitor/ble-bridge.env and run: systemctl enable --now meshtastic-ble-bridge",
+      "type": "info"
     }
   ]
 }
